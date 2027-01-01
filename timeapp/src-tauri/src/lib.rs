@@ -1,3 +1,5 @@
+mod ai_cli;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -37,6 +39,12 @@ pub fn run() {
             sql: include_str!("../migrations/0004_pdfs.sql"),
             kind: tauri_plugin_sql::MigrationKind::Up,
         },
+        tauri_plugin_sql::Migration {
+            version: 5,
+            description: "ai_settings",
+            sql: include_str!("../migrations/0005_ai_settings.sql"),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
     ];
 
     tauri::Builder::default()
@@ -53,6 +61,7 @@ pub fn run() {
             has_api_key,
             clear_api_key,
             chat_completion,
+            chat_cli,
             fetch_available_models
         ])
         .run(tauri::generate_context!())
@@ -495,4 +504,41 @@ async fn chat_completion(
         }
         _ => Err(format!("Unknown AI provider: {provider}")),
     }
+}
+
+#[derive(Serialize)]
+struct CliChatResult {
+    reply: String,
+    session_id: Option<String>,
+}
+
+/// Run a local CLI agent (OpenCode by default) with the chat prompt on stdin.
+/// Uses the user's existing CLI login, so no API key is needed.
+#[tauri::command]
+async fn chat_cli(
+    cli_command: String,
+    prompt: String,
+    session_id: Option<String>,
+) -> Result<CliChatResult, String> {
+    if cli_command.trim().is_empty() {
+        return Err("CLI command is empty. Set one in Chat Settings.".into());
+    }
+    let output = match ai_cli::call_llm_cli(&cli_command, &prompt, session_id.as_deref()).await {
+        Ok(out) => out,
+        Err(err) if session_id.is_some() => {
+            // The stored session may have expired or been deleted; retry fresh.
+            ai_cli::call_llm_cli(&cli_command, &prompt, None)
+                .await
+                .map_err(|err2| format!("{err}\nRetry without session failed: {err2}"))?
+        }
+        Err(err) => return Err(err),
+    };
+    let reply = ai_cli::extract_answer_text(&output.raw).trim().to_string();
+    if reply.is_empty() {
+        return Err("The CLI returned no text.".into());
+    }
+    Ok(CliChatResult {
+        reply,
+        session_id: output.session_id,
+    })
 }

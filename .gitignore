@@ -6,5 +6,8 @@
 # Built test binary
 /test/
 
+# Root Rust build output
+/target/
+
 # OS
 .DS_Store

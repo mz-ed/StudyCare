@@ -1,8 +1,22 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { PROVIDERS, getProvider, extractPdfText } from "../lib/ai";
+import {
+  PROVIDERS,
+  CLI_PRESETS,
+  buildCliPrompt,
+  defaultCliCommand,
+  detectCliTool,
+  extractPdfText,
+  getProvider,
+} from "../lib/ai";
 import { readPdf } from "../lib/pdf";
-import { fetchPdfs, fetchNotes } from "../lib/api";
+import {
+  clearAiSetting,
+  fetchPdfs,
+  fetchNotes,
+  getAiSetting,
+  setAiSetting,
+} from "../lib/api";
 import type { Pdf } from "../lib/types";
 
 const LS_PROVIDER = "ai.provider";
@@ -11,6 +25,11 @@ const LS_MODEL = "ai.model";
 interface Msg {
   role: "user" | "assistant";
   content: string;
+}
+
+interface CliChatResult {
+  reply: string;
+  session_id: string | null;
 }
 
 function ModelPicker({
@@ -97,6 +116,12 @@ function ModelPicker({
 
 export function AiChat() {
   const savedProvider = localStorage.getItem(LS_PROVIDER) || "gemini";
+  const [backend, setBackend] = useState<"cli" | "api">("cli");
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [cliTool, setCliTool] = useState("opencode");
+  const [cliCommand, setCliCommand] = useState(defaultCliCommand);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+
   const [provider, setProvider] = useState(savedProvider);
   const [model, setModel] = useState(localStorage.getItem(LS_MODEL) ?? "");
   const [models, setModels] = useState<string[]>([]);
@@ -117,9 +142,31 @@ export function AiChat() {
 
   useEffect(() => {
     fetchPdfs().then(setPdfs).catch(() => {});
+    void (async () => {
+      try {
+        const [savedBackend, savedCommand, savedSession] = await Promise.all([
+          getAiSetting("chat.backend"),
+          getAiSetting("cli.command"),
+          getAiSetting("cli.session_id"),
+        ]);
+        if (savedBackend === "api" || savedBackend === "cli") {
+          setBackend(savedBackend);
+        }
+        if (savedCommand) {
+          setCliCommand(savedCommand);
+          setCliTool(detectCliTool(savedCommand));
+        }
+        setSessionId(savedSession);
+      } catch {
+        /* use defaults */
+      }
+      setSettingsLoaded(true);
+    })();
   }, []);
 
   useEffect(() => {
+    if (!settingsLoaded || backend !== "api") return;
+    let cancelled = false;
     setApiKeySaved(false);
     setKeyDraft("");
     setKeyStatus("");
@@ -127,38 +174,51 @@ export function AiChat() {
     setModels([]);
     setModelsError("");
     void (async () => {
-      const ok = await checkKey(provider);
-      if (ok) await loadModels(provider);
+      const ok = await checkKey(provider, () => cancelled);
+      if (ok && !cancelled) await loadModels(provider, () => cancelled);
     })();
-  }, [provider]);
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, provider, settingsLoaded]);
 
-  async function checkKey(prov: string): Promise<boolean> {
+  async function checkKey(
+    prov: string,
+    isCancelled: () => boolean = () => false,
+  ): Promise<boolean> {
     try {
       const ok = await invoke<boolean>("has_api_key", { provider: prov });
+      if (isCancelled()) return false;
       setApiKeySaved(ok);
       return ok;
     } catch {
-      setApiKeySaved(false);
+      if (!isCancelled()) setApiKeySaved(false);
       return false;
     }
   }
 
-  async function loadModels(prov: string) {
+  async function loadModels(
+    prov: string,
+    isCancelled: () => boolean = () => false,
+  ) {
     setModelsLoading(true);
     setModelsError("");
     try {
       const list = await invoke<string[]>("fetch_available_models", {
         provider: prov,
       });
+      if (isCancelled()) return;
       setModels(list);
       if (list.length) {
         setModel((prev) => (list.includes(prev) ? prev : list[0]));
       }
     } catch (e) {
-      setModels([]);
-      setModelsError(String(e));
+      if (!isCancelled()) {
+        setModels([]);
+        setModelsError(String(e));
+      }
     } finally {
-      setModelsLoading(false);
+      if (!isCancelled()) setModelsLoading(false);
     }
   }
 
@@ -190,6 +250,37 @@ export function AiChat() {
     } catch {
       /* ignore */
     }
+  }
+
+  function persistSetting(key: string, value: string) {
+    setAiSetting(key, value).catch(() => {});
+  }
+
+  function handleBackendChange(next: "cli" | "api") {
+    setBackend(next);
+    persistSetting("chat.backend", next);
+  }
+
+  function handleCliToolChange(tool: string) {
+    setCliTool(tool);
+    const preset = CLI_PRESETS[tool];
+    if (preset) {
+      setCliCommand(preset);
+      persistSetting("cli.command", preset);
+    }
+  }
+
+  function handleCliCommandChange(cmd: string) {
+    setCliCommand(cmd);
+    setCliTool(detectCliTool(cmd));
+    persistSetting("cli.command", cmd);
+  }
+
+  function handleNewChat() {
+    if (sending) return;
+    setMessages([]);
+    setSessionId(null);
+    clearAiSetting("cli.session_id").catch(() => {});
   }
 
   function handleProviderChange(prov: string) {
@@ -253,12 +344,29 @@ export function AiChat() {
     try {
       const context = await buildContext();
       setPreparing(false);
-      const reply = await invoke<string>("chat_completion", {
-        provider,
-        model,
-        messages: history,
-        context,
-      });
+      let reply: string;
+      if (backend === "cli") {
+        const result = await invoke<CliChatResult>("chat_cli", {
+          cliCommand,
+          prompt: buildCliPrompt(history, context, Boolean(sessionId)),
+          sessionId,
+        });
+        reply = result.reply;
+        const nextSession = result.session_id ?? null;
+        setSessionId(nextSession);
+        if (nextSession) {
+          persistSetting("cli.session_id", nextSession);
+        } else {
+          clearAiSetting("cli.session_id").catch(() => {});
+        }
+      } else {
+        reply = await invoke<string>("chat_completion", {
+          provider,
+          model,
+          messages: history,
+          context,
+        });
+      }
       setMessages([...history, { role: "assistant", content: reply }]);
     } catch (e) {
       setMessages([
@@ -286,93 +394,160 @@ export function AiChat() {
 
         <div className="ai-settings-grid">
           <label>
-            Provider
+            Backend
             <select
-              value={provider}
-              onChange={(e) => handleProviderChange(e.target.value)}
+              value={backend}
+              onChange={(e) =>
+                handleBackendChange(e.target.value as "cli" | "api")
+              }
             >
-              {PROVIDERS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              <option value="cli">OpenCode CLI (local, no API key)</option>
+              <option value="api">Hosted API (API key)</option>
             </select>
-          </label>
-          <label>
-            Model
-            <div className="ai-model-wrap">
-              <ModelPicker
-                value={model}
-                models={models}
-                loading={modelsLoading}
-                error={modelsError}
-                onPick={handleModelChange}
-              />
-              {modelsLoading && (
-                <span className="ai-models-loading">Loading models…</span>
-              )}
-              {!modelsLoading && models.length > 0 && (
-                <span className="ai-models-count">
-                  {models.length} models loaded from {prov.name}
-                </span>
-              )}
-              {!modelsLoading && modelsError && (
-                <span className="ai-models-error">{modelsError}</span>
-              )}
-            </div>
           </label>
         </div>
 
-        {prov.needsKey && (
-          <div className="ai-key-row ai-key-row-flex">
-            <label className="ai-key-label">
-              API key
-              <div className="ai-key-input-row">
-                <input
-                  type="password"
-                  className="ai-key-input"
-                  placeholder={`Paste your ${prov.name} API key here`}
-                  value={keyDraft}
-                  onChange={(e) => {
-                    setKeyDraft(e.target.value);
-                    setKeyStatus("");
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") handleSaveKey();
-                  }}
-                  autoComplete="off"
-                />
-                <button
-                  className="btn-primary btn-small"
-                  onClick={handleSaveKey}
-                  disabled={keySaving || !keyDraft.trim()}
+        {backend === "cli" ? (
+          <div className="ai-cli-settings">
+            <div className="ai-settings-grid">
+              <label>
+                CLI tool
+                <select
+                  value={cliTool}
+                  onChange={(e) => handleCliToolChange(e.target.value)}
                 >
-                  {keySaving ? "Saving…" : "Save key"}
+                  <option value="opencode">OpenCode</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="custom">Custom command</option>
+                </select>
+              </label>
+              <label className="ai-cli-reset">
+                <span>Session</span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-small"
+                  disabled={sending || messages.length === 0}
+                  onClick={handleNewChat}
+                >
+                  New conversation
                 </button>
-                {apiKeySaved && (
-                  <button
-                    className="btn-danger btn-small"
-                    onClick={handleClearKey}
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
+              </label>
+            </div>
+            <label className="ai-cli-command-label">
+              Command (prompt is passed on stdin)
+              <input
+                type="text"
+                className="ai-cli-command"
+                value={cliCommand}
+                onChange={(e) => handleCliCommandChange(e.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+              />
             </label>
-            <div className="ai-key-meta">
-              <span className={`ai-key-status ${apiKeySaved ? "saved" : "missing"}`}>
-                {apiKeySaved ? "Connected — key saved" : "No key saved yet"}
+            <div className="ai-cli-meta">
+              <span className="ai-key-status saved">
+                Uses your local OpenCode login — no API key required
               </span>
-              {keyStatus && (
-                <span className="ai-key-msg">{keyStatus}</span>
-              )}
-              {prov.keyHint && (
+              {sessionId && (
                 <span className="ai-key-hint">
-                  No account leads here — {prov.keyHint} and paste it above.
+                  Continuing session {sessionId.slice(0, 16)}…
                 </span>
               )}
             </div>
           </div>
+        ) : (
+          <>
+            <div className="ai-settings-grid">
+              <label>
+                Provider
+                <select
+                  value={provider}
+                  onChange={(e) => handleProviderChange(e.target.value)}
+                >
+                  {PROVIDERS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Model
+                <div className="ai-model-wrap">
+                  <ModelPicker
+                    value={model}
+                    models={models}
+                    loading={modelsLoading}
+                    error={modelsError}
+                    onPick={handleModelChange}
+                  />
+                  {modelsLoading && (
+                    <span className="ai-models-loading">Loading models…</span>
+                  )}
+                  {!modelsLoading && models.length > 0 && (
+                    <span className="ai-models-count">
+                      {models.length} models loaded from {prov.name}
+                    </span>
+                  )}
+                  {!modelsLoading && modelsError && (
+                    <span className="ai-models-error">{modelsError}</span>
+                  )}
+                </div>
+              </label>
+            </div>
+
+            {prov.needsKey && (
+              <div className="ai-key-row ai-key-row-flex">
+                <label className="ai-key-label">
+                  API key
+                  <div className="ai-key-input-row">
+                    <input
+                      type="password"
+                      className="ai-key-input"
+                      placeholder={`Paste your ${prov.name} API key here`}
+                      value={keyDraft}
+                      onChange={(e) => {
+                        setKeyDraft(e.target.value);
+                        setKeyStatus("");
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleSaveKey();
+                      }}
+                      autoComplete="off"
+                    />
+                    <button
+                      className="btn-primary btn-small"
+                      onClick={handleSaveKey}
+                      disabled={keySaving || !keyDraft.trim()}
+                    >
+                      {keySaving ? "Saving…" : "Save key"}
+                    </button>
+                    {apiKeySaved && (
+                      <button
+                        className="btn-danger btn-small"
+                        onClick={handleClearKey}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </label>
+                <div className="ai-key-meta">
+                  <span className={`ai-key-status ${apiKeySaved ? "saved" : "missing"}`}>
+                    {apiKeySaved ? "Connected — key saved" : "No key saved yet"}
+                  </span>
+                  {keyStatus && (
+                    <span className="ai-key-msg">{keyStatus}</span>
+                  )}
+                  {prov.keyHint && (
+                    <span className="ai-key-hint">
+                      No account leads here — {prov.keyHint} and paste it above.
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         <div className="ai-context-row">
@@ -411,21 +586,28 @@ export function AiChat() {
       <div className="ai-chat-area">
         {messages.length === 0 && (
           <div className="ai-chat-empty">
-            Ask a question to get started. Attach your notes and PDFs in settings
-            so the AI can reference them.
+            {backend === "cli"
+              ? "Ask a question to get started. OpenCode runs locally with your existing login; attach notes and PDFs in settings so it can reference them."
+              : "Ask a question to get started. Attach your notes and PDFs in settings so the AI can reference them."}
           </div>
         )}
         {messages.map((m, i) => (
           <div key={i} className={`ai-msg ai-${m.role}`}>
             <div className="ai-msg-role">
-              {m.role === "assistant" ? "AI" : "You"}
+              {m.role === "assistant"
+                ? backend === "cli"
+                  ? "OpenCode"
+                  : "AI"
+                : "You"}
             </div>
             <div className="ai-msg-text">{m.content}</div>
           </div>
         ))}
         {sending && (
           <div className="ai-msg ai-assistant">
-            <div className="ai-msg-role">AI</div>
+            <div className="ai-msg-role">
+              {backend === "cli" ? "OpenCode" : "AI"}
+            </div>
             <div className="ai-msg-text ai-thinking">
               {preparing ? "Preparing context…" : "Thinking…"}
             </div>

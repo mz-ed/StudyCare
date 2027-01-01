@@ -9,6 +9,8 @@ A desktop study tracker for medical students, built with Tauri v2 (Rust backend)
 - 🩺 **Exams** — track upcoming exams with live countdowns and scored results
 - 📅 **Calendar** — pick a day and add study plans, exams, and notes with color-coded categories
 - 🏛 **Dashboard** — overview of courses, study hours, exam countdowns, and completion
+- 📘 **Study Center** — notes, PDF reader, and PDF annotations
+- 🤖 **AI Chat** — ask questions with your notes and PDFs as context, via a local **OpenCode CLI** backend (uses your existing OpenCode login, no API key needed) or a hosted API provider
 
 ## Tech Stack
 
@@ -32,6 +34,15 @@ timeapp/
     ├── migrations/      # SQL schema migrations
     └── tauri.conf.json  # App configuration
 ```
+
+## AI Chat backends
+
+AI Chat defaults to the **OpenCode CLI** backend: it invokes `opencode run "$(cat)" --format json`
+(`opencode run --format json` on Windows) with the prompt on stdin, so it uses your existing
+OpenCode login with no API key. Replies and the OpenCode session ID are parsed from the JSON event
+stream; subsequent messages resume that session, and **New conversation** starts a fresh one. The
+command is editable in Chat Settings (OpenCode, Claude Code, or custom) and stored in SQLite along
+with the session ID. Choose **Hosted API** in Chat Settings to use the key-based providers instead.
 
 ## Development
 

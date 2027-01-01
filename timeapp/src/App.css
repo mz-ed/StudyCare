@@ -1926,6 +1926,48 @@ label {
   color: var(--text-muted);
 }
 
+.ai-cli-settings {
+  margin-top: 0.4rem;
+}
+
+.ai-cli-reset {
+  justify-content: flex-end;
+}
+
+.ai-cli-reset span {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ai-cli-command-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.75rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ai-cli-command {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.ai-cli-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin-top: 0.4rem;
+}
+
 .ai-context-row {
   margin-top: 0.85rem;
   display: flex;
@@ -2128,6 +2170,7 @@ label {
 
 [data-theme="dark"] .ai-settings-grid select,
 [data-theme="dark"] .ai-settings-grid input,
+[data-theme="dark"] .ai-cli-command,
 [data-theme="dark"] .ai-key-input,
 [data-theme="dark"] .ai-input {
   background: var(--input-bg);

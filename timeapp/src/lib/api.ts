@@ -387,3 +387,22 @@ export async function upsertPdfNote(
     [pdfId, content],
   );
 }
+
+export async function getAiSetting(key: string): Promise<string | null> {
+  const rows = await query<{ value: string }>(
+    "SELECT value FROM ai_settings WHERE key = $1",
+    [key],
+  );
+  return rows[0]?.value ?? null;
+}
+
+export async function setAiSetting(key: string, value: string): Promise<void> {
+  await execute(
+    "INSERT INTO ai_settings (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [key, value],
+  );
+}
+
+export async function clearAiSetting(key: string): Promise<void> {
+  await execute("DELETE FROM ai_settings WHERE key = $1", [key]);
+}
